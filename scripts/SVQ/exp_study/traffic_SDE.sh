@@ -8,8 +8,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 # ===== Conda 环境 =====
-source /home/admin/miniconda3/etc/profile.d/conda.sh
+# === 自动定位 conda.sh（不同镜像路径不一样）===
+if [ -f "/opt/conda/etc/profile.d/conda.sh" ]; then
+  source /opt/conda/etc/profile.d/conda.sh
+elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+  source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then
+  source "$HOME/anaconda3/etc/profile.d/conda.sh"
+elif [ -f "/usr/local/miniconda/etc/profile.d/conda.sh" ]; then
+  source /usr/local/miniconda/etc/profile.d/conda.sh
+elif [ -f "/usr/local/anaconda/etc/profile.d/conda.sh" ]; then
+  source /usr/local/anaconda/etc/profile.d/conda.sh
+else
+  echo "[ERROR] conda.sh not found. Please locate conda.sh in this container."
+  echo "[HINT] try: find / -name conda.sh 2>/dev/null | head -n 20"
+  exit 1
+fi
+
 conda activate D3U
+
 
 # ===== 平台分布式环境变量（按你截图的平台）=====
 export MASTER_ADDR="${VC_WORKER_HOSTS_0}"
