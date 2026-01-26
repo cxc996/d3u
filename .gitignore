@@ -1,0 +1,26 @@
+# 排除大的预测结果文件
+*.npy
+test_results/
+results/
+
+# Python相关
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.env
+
+# 数据文件
+*.csv
+*.txt
+dataset/
+
+# 日志文件
+*.log
+
+# 系统文件
+.DS_Store
+Thumbs.db

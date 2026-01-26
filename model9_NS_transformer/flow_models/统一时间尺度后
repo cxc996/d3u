@@ -1,0 +1,356 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ConditionalFlowMatching(nn.Module):
+    """
+    TimeFlow 对齐的条件流匹配模型（残差模式）
+    关键改进：
+    1. 无噪线性路径（训练稳定）
+    2. 统一的 base distribution（训练-采样一致）
+    3. TimeFlow SDE 支持（给输出加噪而非路径）
+    4. 移除多余噪声源（只保留必要的随机性）
+    5. TimeFlow t-shifting 时间调度
+    """
+    def __init__(self, configs):
+        super().__init__()
+        self.configs = configs
+        
+        # 速度预测网络
+        if configs.denoise_model == 'PatchDN':
+            from model9_NS_transformer.denoise_models.PatchDN import PatchDN
+            self.velocity_net = PatchDN(configs)
+        elif configs.denoise_model == 'CNN':
+            from model9_NS_transformer.denoise_models.CNN import CNN
+            self.velocity_net = CNN(configs)
+        elif configs.denoise_model == 'MLP':
+            from model9_NS_transformer.denoise_models.MLP import MLP
+            self.velocity_net = MLP(configs)
+        else:
+            raise ValueError(f"Unsupported denoise_model: {configs.denoise_model}")
+        
+        # ===== 核心参数：base distribution 的标准差 =====
+        # 残差模式：z0 ~ N(0, base_sigma^2)
+        # 建议值：1.0（通用）或根据残差 std 调整
+        self.base_sigma = getattr(configs, 'fm_base_sigma', 1.0)
+        
+        # ===== 重建损失（先关闭）=====
+        self.recon_weight = getattr(configs, 'fm_recon_weight', 0.0)
+        
+        # ODE参数
+        self.ode_steps = getattr(configs, 'fm_ode_steps', 50)
+        
+        # ===== TimeFlow t-shifting 参数 =====
+        self.alpha = getattr(configs, 'fm_alpha', 3.0)  # TimeFlow 默认值
+        self.time_scalar = getattr(configs, 'fm_time_scalar', 1000)  # 时间缩放
+        
+        # 概率预测参数
+        self.num_samples = getattr(configs, 'fm_num_samples', 50)
+        
+        # ===== SDE 参数（TimeFlow 风格）=====
+        self.use_sde = getattr(configs, 'fm_use_sde', False)
+        self.sde_noise = getattr(configs, 'fm_sde_noise', 0.1)
+        
+        print(f'[ConditionalFlowMatching - TimeFlow Aligned] Configuration:')
+        print(f'  - Base sigma (z0 ~ N(0, sigma^2)): {self.base_sigma}')
+        print(f'  - Use SDE: {self.use_sde}')
+        if self.use_sde:
+            print(f'  - SDE noise: {self.sde_noise}')
+        print(f'  - Reconstruction weight: {self.recon_weight}')
+        print(f'  - ODE steps: {self.ode_steps}')
+        print(f'  - Num samples (probabilistic): {self.num_samples}')
+        print(f'  - TimeFlow alpha: {self.alpha}')
+        print(f'  - Time scalar: {self.time_scalar}')
+    
+    def compute_conditional_flow(self, x0, x1, t):
+        """
+        ===== TimeFlow 风格的无噪线性路径 =====
+        
+        残差模式：
+        1. x0 是全 0 模板
+        2. 真正的起点：z0 ~ N(0, base_sigma^2)
+        3. 路径：x_t = (1-t)*z0 + t*x1
+        4. target：v* = x1 - z0
+        """
+        # 采样起点分布（训练与采样一致的关键）
+        z0 = x0 + self.base_sigma * torch.randn_like(x0)
+        
+        t_expanded = t.view(-1, 1, 1)
+        
+        # 无噪线性插值（TimeFlow 标准路径）
+        x_t = (1 - t_expanded) * z0 + t_expanded * x1
+        
+        # 简单线性速度（TimeFlow 标准 target）
+        target_velocity = x1 - z0
+        
+        return x_t, target_velocity, z0
+    
+    def forward(self, x1, x0, t_batch, cond):
+        """===== TimeFlow 风格的训练前向传播 ====="""
+        batch_size = x1.shape[0]
+        
+        if t_batch is None:
+            t = torch.rand(batch_size, device=x1.device)
+            t_scaled = t * self.time_scalar  # ← 新增：乘 1000
+        else:
+            t = t_batch
+        
+        # 计算条件流（无噪路径）
+        x_t, target_velocity, z0 = self.compute_conditional_flow(x0, x1, t)
+        
+        # # 预测速度
+        # pred_velocity = self.velocity_net(x_t, t, cond)
+        # 传给网络时用缩放后的 t_scaled
+        pred_velocity = self.velocity_net(x_t, t_scaled, cond)  # ← 修改
+    
+        # ===== TimeFlow SDE 训练：给输出加噪（而非路径）=====
+        # if self.use_sde:
+        #     t_expanded = t.view(-1, 1, 1)
+        #     variance = t_expanded * (1 - t_expanded) * (self.sde_noise ** 2)
+        if self.use_sde:
+            variance = t * (1 - t) * (self.sde_noise ** 2)
+            noise = torch.randn_like(pred_velocity) * torch.sqrt(variance + 1e-8)
+            # 调试输出
+            print(f"SDE noise std: {noise.std().item():.4f}")
+            print(f"Velocity std: {pred_velocity.std().item():.4f}")
+            pred_velocity = pred_velocity + noise
+        
+        # ===== 主损失：velocity matching =====
+        velocity_loss = F.mse_loss(pred_velocity, target_velocity)
+        
+        # ===== 可选：重建损失（先关闭）=====
+        if self.recon_weight > 0:
+            x1_reconstructed = x_t + (1 - t.view(-1, 1, 1)) * pred_velocity
+            reconstruction_loss = F.mse_loss(x1_reconstructed, x1)
+        else:
+            reconstruction_loss = torch.tensor(0.0, device=x1.device)
+        
+        total_loss = velocity_loss + self.recon_weight * reconstruction_loss
+        
+        loss_dict = {
+            'total_loss': total_loss,
+            'velocity_loss': velocity_loss.item(),
+            'recon_loss': reconstruction_loss.item() if self.recon_weight > 0 else 0.0,
+            'crps_loss': 0.0,
+            'avg_sigma': self.base_sigma
+        }
+        
+        return pred_velocity, target_velocity, loss_dict
+    
+    # @torch.no_grad()
+    # def sample_multiple(self, x0, cond, n_samples=None, method='euler', add_noise=True):
+    #     """
+    #     多次采样用于概率预测
+    #     多样性来源：每次 sample 内部重新采样 z0 ~ N(0, base_sigma^2)
+    #     """
+    #     if n_samples is None:
+    #         n_samples = self.num_samples
+        
+    #     all_samples = []
+    #     for _ in range(n_samples):
+    #         if method == 'euler':
+    #             sample, _ = self.sample_euler(x0, cond, n_steps=self.ode_steps, add_noise=False)
+    #         elif method == 'rk4':
+    #             sample, _ = self.sample_rk4(x0, cond, n_steps=self.ode_steps, add_noise=False)
+    #         else:
+    #             raise ValueError(f"Unknown method: {method}")
+    #         all_samples.append(sample)
+        
+    #     return torch.stack(all_samples, dim=0)
+
+    # @torch.no_grad()
+    # def sample_euler(self, x0, cond, n_steps=None, add_noise=True):
+    #     """===== TimeFlow 风格的 Euler-Maruyama 采样 ====="""
+    #     if n_steps is None:
+    #         n_steps = self.ode_steps
+        
+    #     # 起点采样（训练一致）
+    #     x_t = x0 + self.base_sigma * torch.randn_like(x0)
+        
+    #     # TimeFlow t-shifting
+    #     timesteps = torch.linspace(0, 1, n_steps + 1, device=x0.device)
+    #     t_shifted = 1 - (self.alpha * timesteps) / (1 + (self.alpha - 1) * timesteps)
+    #     t_shifted = t_shifted.flip(0)
+        
+    #     trajectory = [x_t.cpu()]
+        
+    #     for t_curr, t_prev in zip(t_shifted[:-1], t_shifted[1:]):
+    #         dt = t_prev - t_curr
+    #         t_tensor = torch.full((x_t.shape[0],), t_curr * self.time_scalar, device=x_t.device)
+            
+    #         velocity = self.velocity_net(x_t, t_tensor, cond)
+    #         x_t = x_t + dt * velocity
+            
+    #         # TimeFlow SDE 扩散项
+    #         if self.use_sde:
+    #             diffusion = self.sde_noise
+    #             sde_noise = torch.randn_like(x_t) * torch.sqrt(torch.abs(dt))
+    #             x_t = x_t + diffusion * sde_noise
+            
+    #         trajectory.append(x_t.cpu())
+        
+    #     return x_t, trajectory
+
+    # @torch.no_grad()
+    # def sample_rk4(self, x0, cond, n_steps=None, add_noise=True):
+    #     """===== TimeFlow 风格的 RK4 采样 ====="""
+    #     if n_steps is None:
+    #         n_steps = self.ode_steps
+        
+    #     x_t = x0 + self.base_sigma * torch.randn_like(x0)
+        
+    #     timesteps = torch.linspace(0, 1, n_steps + 1, device=x0.device)
+    #     t_shifted = 1 - (self.alpha * timesteps) / (1 + (self.alpha - 1) * timesteps)
+    #     t_shifted = t_shifted.flip(0)
+        
+    #     trajectory = [x_t.cpu()]
+        
+    #     for i in range(len(t_shifted) - 1):
+    #         t_curr = t_shifted[i]
+    #         t_prev = t_shifted[i + 1]
+    #         dt = t_prev - t_curr
+            
+    #         t_curr_scaled = torch.full((x_t.shape[0],), t_curr * self.time_scalar, device=x_t.device)
+    #         t_mid = (t_curr + t_prev) / 2
+    #         t_mid_scaled = torch.full((x_t.shape[0],), t_mid * self.time_scalar, device=x_t.device)
+    #         t_prev_scaled = torch.full((x_t.shape[0],), t_prev * self.time_scalar, device=x_t.device)
+            
+    #         k1 = self.velocity_net(x_t, t_curr_scaled, cond)
+    #         k2 = self.velocity_net(x_t + 0.5 * dt * k1, t_mid_scaled, cond)
+    #         k3 = self.velocity_net(x_t + 0.5 * dt * k2, t_mid_scaled, cond)
+    #         k4 = self.velocity_net(x_t + dt * k3, t_prev_scaled, cond)
+            
+    #         x_t = x_t + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+            
+    #         if self.use_sde:
+    #             diffusion = self.sde_noise
+    #             sde_noise = torch.randn_like(x_t) * torch.sqrt(torch.abs(dt))
+    #             x_t = x_t + diffusion * sde_noise
+            
+    #         trajectory.append(x_t.cpu())
+        
+    #     return x_t, trajectory
+    @torch.no_grad()
+    def sample_multiple(self, x0, cond, n_samples=None, method='euler', add_noise=True):
+        """
+        多次采样用于概率预测
+        ===== 关键修复：确保样本多样性 =====
+        """
+        if n_samples is None:
+            n_samples = self.num_samples
+        
+        all_samples = []
+        for _ in range(n_samples):
+            # ← 修复1：每次重新采样不同的起点
+            z0 = x0 + self.base_sigma * torch.randn_like(x0)
+            
+            if method == 'euler':
+                sample, _ = self.sample_euler(z0, cond, n_steps=self.ode_steps, add_noise=self.use_sde)  # ← 修复2：使用SDE配置
+            elif method == 'rk4':
+                sample, _ = self.sample_rk4(z0, cond, n_steps=self.ode_steps, add_noise=self.use_sde)
+            else:
+                raise ValueError(f"Unknown method: {method}")
+            all_samples.append(sample)
+        
+        return torch.stack(all_samples, dim=0)
+
+    @torch.no_grad()
+    def sample_euler(self, x0, cond, n_steps=None, add_noise=True):
+        """
+        ===== 修复：移除内部的起点采样，使用传入的 x0 =====
+        """
+        if n_steps is None:
+            n_steps = self.ode_steps
+        
+        # ← 修复：不再重新采样，直接使用传入的 x0 (已经是 z0)
+        x_t = x0  
+        
+        timesteps = torch.linspace(0, 1, n_steps + 1, device=x0.device)
+        t_shifted = 1 - (self.alpha * timesteps) / (1 + (self.alpha - 1) * timesteps)
+        t_shifted = t_shifted.flip(0)
+        
+        trajectory = [x_t.cpu()]
+        
+        for t_curr, t_prev in zip(t_shifted[:-1], t_shifted[1:]):
+            dt = t_prev - t_curr
+            t_tensor = torch.full((x_t.shape[0],), t_curr * self.time_scalar, device=x_t.device)
+            
+            velocity = self.velocity_net(x_t, t_tensor, cond)
+            x_t = x_t + dt * velocity
+            
+            # ← 修复：只在启用SDE时加噪
+            if self.use_sde and add_noise:
+                diffusion = self.sde_noise
+                sde_noise = torch.randn_like(x_t) * torch.sqrt(torch.abs(dt))
+                x_t = x_t + diffusion * sde_noise
+            
+            trajectory.append(x_t.cpu())
+        
+        return x_t, trajectory
+
+    # ← 同样修复 sample_rk4
+    @torch.no_grad()
+    def sample_rk4(self, x0, cond, n_steps=None, add_noise=True):
+        if n_steps is None:
+            n_steps = self.ode_steps
+        
+        x_t = x0  # ← 直接使用传入的 x0
+        
+        timesteps = torch.linspace(0, 1, n_steps + 1, device=x0.device)
+        t_shifted = 1 - (self.alpha * timesteps) / (1 + (self.alpha - 1) * timesteps)
+        t_shifted = t_shifted.flip(0)
+        
+        trajectory = [x_t.cpu()]
+        
+        for i in range(len(t_shifted) - 1):
+            t_curr = t_shifted[i]
+            t_prev = t_shifted[i + 1]
+            dt = t_prev - t_curr
+            
+            t_curr_scaled = torch.full((x_t.shape[0],), t_curr * self.time_scalar, device=x_t.device)
+            t_mid = (t_curr + t_prev) / 2
+            t_mid_scaled = torch.full((x_t.shape[0],), t_mid * self.time_scalar, device=x_t.device)
+            t_prev_scaled = torch.full((x_t.shape[0],), t_prev * self.time_scalar, device=x_t.device)
+            
+            k1 = self.velocity_net(x_t, t_curr_scaled, cond)
+            k2 = self.velocity_net(x_t + 0.5 * dt * k1, t_mid_scaled, cond)
+            k3 = self.velocity_net(x_t + 0.5 * dt * k2, t_mid_scaled, cond)
+            k4 = self.velocity_net(x_t + dt * k3, t_prev_scaled, cond)
+            
+            x_t = x_t + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+            
+            if self.use_sde and add_noise:
+                diffusion = self.sde_noise
+                sde_noise = torch.randn_like(x_t) * torch.sqrt(torch.abs(dt))
+                x_t = x_t + diffusion * sde_noise
+            
+            trajectory.append(x_t.cpu())
+        
+        return x_t, trajectory
+
+    def sample(self, x0, cond, n_steps=None, method='euler', add_noise=True):
+        if method == 'euler':
+            return self.sample_euler(x0, cond, n_steps, add_noise)
+        elif method == 'rk4':
+            return self.sample_rk4(x0, cond, n_steps, add_noise)
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+
+class FlowMatchingWrapper(nn.Module):
+    """包装器（保持接口兼容）"""
+    def __init__(self, configs):
+        super().__init__()
+        self.flow_model = ConditionalFlowMatching(configs)
+        self.args = configs
+        self.num_timesteps = 1
+        self.ode_steps = getattr(configs, 'fm_ode_steps', 50)
+        
+    def forward(self, x, t, cond):
+        return self.flow_model.velocity_net(x, t, cond)
+    
+    def sample(self, x0, cond, n_steps=None, method='euler', add_noise=True):
+        return self.flow_model.sample(x0, cond, n_steps, method, add_noise)
+    
+    def sample_multiple(self, x0, cond, n_samples=None, method='euler', add_noise=True):
+        return self.flow_model.sample_multiple(x0, cond, n_samples, method, add_noise)
