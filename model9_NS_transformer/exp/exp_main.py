@@ -156,6 +156,12 @@ class Exp_Main(Exp_Basic):
                 batch_y = batch_y.float().to(self.device)
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
+                if not torch.isfinite(batch_x).all() or not torch.isfinite(batch_y).all():
+                    print(
+                        f"⚠️ NaN/Inf detected in validation/test input at batch {i}; "
+                        "skipping this batch."
+                    )
+                    continue
 
                 # decoder input
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
@@ -225,8 +231,13 @@ class Exp_Main(Exp_Basic):
                     loss = criterion(output, target)
 
                 loss = loss.detach().cpu()
+                if not torch.isfinite(loss):
+                    print(f"⚠️ NaN/Inf detected in validation/test loss at batch {i}; skipping.")
+                    continue
                 total_loss.append(loss)
         
+        if len(total_loss) == 0:
+            return float("nan")
         total_loss = np.average(total_loss)
         self.model.train()
         return total_loss
@@ -531,6 +542,12 @@ class Exp_Main(Exp_Basic):
                 batch_y = batch_y.float().to(self.device)
                 batch_x_mark = batch_x_mark.float().to(self.device)
                 batch_y_mark = batch_y_mark.float().to(self.device)
+                if not torch.isfinite(batch_x).all() or not torch.isfinite(batch_y).all():
+                    print(
+                        f"⚠️ NaN/Inf detected in test input at batch {i}; "
+                        "skipping this batch."
+                    )
+                    continue
 
                 # decoder input
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
