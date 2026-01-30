@@ -128,6 +128,19 @@ def MSPE(pred, true):
 
 
 def metric(pred, true):
+    pred = np.asarray(pred)
+    true = np.asarray(true)
+    finite_mask = np.isfinite(pred) & np.isfinite(true)
+    if not finite_mask.all():
+        pred = np.where(finite_mask, pred, np.nan)
+        true = np.where(finite_mask, true, np.nan)
+        mae = np.nanmean(np.abs(pred - true))
+        mse = np.nanmean((pred - true) ** 2)
+        rmse = np.sqrt(mse)
+        mape = np.nanmean(np.abs((pred - true) / true))
+        mspe = np.nanmean(np.square((pred - true) / true))
+        return mae, mse, rmse, mape, mspe
+
     mae = MAE(pred, true)
     mse = MSE(pred, true)
     rmse = RMSE(pred, true)

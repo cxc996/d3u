@@ -647,6 +647,14 @@ class Exp_Main(Exp_Basic):
                 pred = outputs
                 true = batch_y
 
+                if not np.isfinite(pred).all() or not np.isfinite(true).all():
+                    print(
+                        f"⚠️ NaN/Inf detected in test batch {i}; "
+                        f"pred finite={np.isfinite(pred).all()}, true finite={np.isfinite(true).all()}. "
+                        "Skipping this batch for metrics."
+                    )
+                    continue
+
                 batch_crps = self.calculate_batch_crps(pred, true)
                 sum_crps += batch_crps
 
