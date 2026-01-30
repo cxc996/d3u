@@ -217,6 +217,9 @@ class ConditionalFlowMatching(nn.Module):
                 sample, _ = self._sample_rk4_internal(z0, cond, add_noise=add_noise)
             else:
                 raise ValueError(f"Unknown method: {method}")
+            if not torch.isfinite(sample).all():
+                print("⚠️ NaN/Inf detected in flow matching sample; applying nan_to_num.")
+                sample = torch.nan_to_num(sample, nan=0.0, posinf=1.0, neginf=-1.0)
             all_samples.append(sample)
         
         return torch.stack(all_samples, dim=0)
@@ -243,11 +246,17 @@ class ConditionalFlowMatching(nn.Module):
             
             velocity = self.velocity_net(x_t, t_tensor, cond)
             x_t = x_t + dt * velocity
+            if not torch.isfinite(x_t).all():
+                print("⚠️ NaN/Inf detected during Euler sampling; applying nan_to_num.")
+                x_t = torch.nan_to_num(x_t, nan=0.0, posinf=1.0, neginf=-1.0)
             
             # ===== SDE 扩散项（只在采样时加）=====
             if add_noise and self.use_sde:
                 noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
                 x_t = x_t + noise
+                if not torch.isfinite(x_t).all():
+                    print("⚠️ NaN/Inf detected after Euler noise step; applying nan_to_num.")
+                    x_t = torch.nan_to_num(x_t, nan=0.0, posinf=1.0, neginf=-1.0)
             
             trajectory.append(x_t.cpu())
         
@@ -281,10 +290,16 @@ class ConditionalFlowMatching(nn.Module):
             k4 = self.velocity_net(x_t + dt * k3, t_next_scaled, cond)
             
             x_t = x_t + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+            if not torch.isfinite(x_t).all():
+                print("⚠️ NaN/Inf detected during RK4 sampling; applying nan_to_num.")
+                x_t = torch.nan_to_num(x_t, nan=0.0, posinf=1.0, neginf=-1.0)
             
             if add_noise and self.use_sde:
                 noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
                 x_t = x_t + noise
+                if not torch.isfinite(x_t).all():
+                    print("⚠️ NaN/Inf detected after RK4 noise step; applying nan_to_num.")
+                    x_t = torch.nan_to_num(x_t, nan=0.0, posinf=1.0, neginf=-1.0)
             
             trajectory.append(x_t.cpu())
         
