@@ -677,6 +677,13 @@ class Exp_Main(Exp_Basic):
 
                 pred_ns = np.mean(pred, axis=1)
                 print('test2 shape:', pred_ns.shape, true.shape)
+                if not np.isfinite(pred_ns).all() or not np.isfinite(true).all():
+                    print(
+                        f"⚠️ NaN/Inf detected after averaging at batch {i}; "
+                        f"pred_ns finite={np.isfinite(pred_ns).all()}, true finite={np.isfinite(true).all()}. "
+                        "Skipping this batch for metrics."
+                    )
+                    continue
                 mae, mse, rmse, mape, mspe = metric(pred_ns, true)
                 print('mae_mse', mae, mse)
                 total_mse += mse * pred_ns.shape[0]
@@ -694,6 +701,9 @@ class Exp_Main(Exp_Basic):
                     minibatch_sample_start = time.time()
 
         print('total_samples', total_samples)
+        if total_samples == 0:
+            print("⚠️ No valid samples to compute metrics; returning NaN results.")
+            return float("nan"), float("nan"), float("nan"), float("nan")
         avg_crps = sum_crps / total_samples
         mse_total = total_mse / total_samples
         mae_total = total_mae / total_samples
@@ -703,6 +713,12 @@ class Exp_Main(Exp_Basic):
         
         preds = np.concatenate(preds, axis=0)
         trues = np.concatenate(trues, axis=0)
+        finite_mask = np.isfinite(preds).all(axis=(1, 2)) & np.isfinite(trues).all(axis=1)
+        if not finite_mask.all():
+            dropped = np.size(finite_mask) - np.count_nonzero(finite_mask)
+            print(f"⚠️ Dropping {dropped} samples with NaN/Inf before CRPS_sum.")
+            preds = preds[finite_mask]
+            trues = trues[finite_mask]
         preds_save = np.array(preds)
         trues_save = np.array(trues)
         crps_sum_v1 = calc_quantile_CRPS_sum(preds, trues)
