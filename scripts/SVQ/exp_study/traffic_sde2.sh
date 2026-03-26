@@ -1,6 +1,4 @@
-#!/bin/bash
-
-# -----------Weather + Flow Matching SDE 版本（优化CRPSsum）--------------
+# -----------Traffic + Flow Matching SDE - SOTA探索--------------
 
 source /home/admin/miniconda3/etc/profile.d/conda.sh
 conda activate D3U
@@ -13,37 +11,26 @@ model_id_name=traffic
 data_name='custom'
 
 random_seed=2021
-
-# ===== 基于ETTm1经验优化CRPSsum =====
-# CRPSsum需要更高的噪声和σ_max来增加样本多样性
-FM_SIGMA_MIN=0.001       
-FM_SIGMA_MAX=0.1       # 提高：0.7 → 0.8（参考ETTm1最优配置）
-FM_ODE_STEPS=50          
-FM_N_SAMPLES=100         # 增加：80 → 100（提升分布估计精度）
-FM_RECON_WEIGHT=0.6     # 提高：0.15 → 0.2（参考ETTm1）
-FM_SDE_NOISE=0.1   # 提高：0.06 → 0.10（ETTm1最优值）
-
 mkdir -p logs
 
-for pred_len in 192
+# ===== 实验3: 微调 FM_RECON_WEIGHT =====
+echo "===== 实验3: 微调 FM_RECON_WEIGHT (0.1-0.4) ====="
+
+for FM_RECON_WEIGHT in 0.1 0.15 0.25 0.3 0.4
 do
-    echo "========================================"
-    echo "训练 Weather 预测长度: ${pred_len} (SVQ + SDE 优化版)"
-    echo "========================================"
-    
     python -u ../../../runner9_NS_transformer.py \
         --is_training \
         --seed $random_seed \
         --root_path $root_path_name \
         --data_path $data_path_name \
-        --model_id ${model_id_name}_${seq_len}_${pred_len}_crpssum_opt \
+        --model_id ${model_id_name}_${seq_len}_192_sota_recon${FM_RECON_WEIGHT} \
         --model $model_name \
         --data_name $model_id_name \
         --data $data_name \
         --features M \
         --seq_len $seq_len \
         --label_len 48 \
-        --pred_len $pred_len \
+        --pred_len 192 \
         --enc_in 862 \
         --dec_in 862 \
         --c_out 862 \
@@ -55,40 +42,161 @@ do
         --fc_dropout 0.2 \
         --head_dropout 0 \
         --depth 1 \
-        --d_model_d 256 \
-        --num_workers 8 \
+        --d_model_d 128 \
+        --num_workers 4 \
         --itr 1 \
         --train_epochs 100 \
         --batch_size 8 \
         --test_batch_size 2 \
         --patience 15 \
-        --des 'Weather_CRPSsum_Opt' \
+        --des 'Traffic_SOTA' \
         --lradj 'type1' \
         --denoise_model 'PatchDN' \
         --kernel_size 15 \
         --fourier_factor 1.0 \
         --svq 1 \
         --wFFN 0 \
-        --num_codebook 1 \
-        --codebook_size 256 \
-        --gpu 2 \
+        --num_codebook 2 \
+        --codebook_size 512 \
+        --gpu 1 \
         --bias \
         --from_scrach \
         --use_residual 1 \
         --use_flow_matching \
         --fm_use_sde \
-        --fm_sde_noise ${FM_SDE_NOISE} \
-        --fm_sigma_min ${FM_SIGMA_MIN} \
-        --fm_sigma_max ${FM_SIGMA_MAX} \
+        --fm_sde_noise 0.1 \
+        --fm_sigma_min 0.001 \
+        --fm_sigma_max 0.8 \
         --fm_recon_weight ${FM_RECON_WEIGHT} \
-        --fm_ode_steps ${FM_ODE_STEPS} \
+        --fm_ode_steps 50 \
         --fm_ode_method 'rk4' \
-        --fm_n_samples ${FM_N_SAMPLES} \
+        --fm_n_samples 100 \
         --learning_rate 0.0001 \
-        2>&1 | tee logs/traffic_ot_${seq_len}_${pred_len}.log
+        2>&1 | tee logs/traffic_sota_recon${FM_RECON_WEIGHT}.log
 done
+
+
+# ===== 实验5: 最优参数组合候选 =====
+echo "===== 实验5: 最优组合验证 ====="
+
+# 候选1: 基于当前最优微调
+python -u ../../../runner9_NS_transformer.py \
+    --is_training \
+    --seed $random_seed \
+    --root_path $root_path_name \
+    --data_path $data_path_name \
+    --model_id ${model_id_name}_${seq_len}_192_sota_best1 \
+    --model $model_name \
+    --data_name $model_id_name \
+    --data $data_name \
+    --features M \
+    --seq_len $seq_len \
+    --label_len 48 \
+    --pred_len 192 \
+    --enc_in 862 \
+    --dec_in 862 \
+    --c_out 862 \
+    --e_layers_c 3 \
+    --n_heads_c 16 \
+    --d_model_c 256 \
+    --d_ff 256 \
+    --dropout 0.2 \
+    --fc_dropout 0.2 \
+    --head_dropout 0 \
+    --depth 1 \
+    --d_model_d 128 \
+    --num_workers 4 \
+    --itr 1 \
+    --train_epochs 120 \
+    --batch_size 8 \
+    --test_batch_size 2 \
+    --patience 18 \
+    --des 'Traffic_SOTA_best1' \
+    --lradj 'type1' \
+    --denoise_model 'PatchDN' \
+    --kernel_size 15 \
+    --fourier_factor 1.0 \
+    --svq 1 \
+    --wFFN 0 \
+    --num_codebook 2 \
+    --codebook_size 512 \
+    --gpu 1 \
+    --bias \
+    --from_scrach \
+    --use_residual 1 \
+    --use_flow_matching \
+    --fm_use_sde \
+    --fm_sde_noise 0.1 \
+    --fm_sigma_min 0.001 \
+    --fm_sigma_max 0.85 \
+    --fm_recon_weight 0.15 \
+    --fm_ode_steps 60 \
+    --fm_ode_method 'rk4' \
+    --fm_n_samples 120 \
+    --learning_rate 0.0001 \
+    2>&1 | tee logs/traffic_sota_best1.log
+
+# 候选2: 融合两个最优配置
+python -u ../../../runner9_NS_transformer.py \
+    --is_training \
+    --seed $random_seed \
+    --root_path $root_path_name \
+    --data_path $data_path_name \
+    --model_id ${model_id_name}_${seq_len}_192_sota_best2 \
+    --model $model_name \
+    --data_name $model_id_name \
+    --data $data_name \
+    --features M \
+    --seq_len $seq_len \
+    --label_len 48 \
+    --pred_len 192 \
+    --enc_in 862 \
+    --dec_in 862 \
+    --c_out 862 \
+    --e_layers_c 3 \
+    --n_heads_c 16 \
+    --d_model_c 256 \
+    --d_ff 256 \
+    --dropout 0.18 \
+    --fc_dropout 0.18 \
+    --head_dropout 0 \
+    --depth 1 \
+    --d_model_d 128 \
+    --num_workers 4 \
+    --itr 1 \
+    --train_epochs 100 \
+    --batch_size 8 \
+    --test_batch_size 2 \
+    --patience 15 \
+    --des 'Traffic_SOTA_best2' \
+    --lradj 'type1' \
+    --denoise_model 'PatchDN' \
+    --kernel_size 15 \
+    --fourier_factor 1.0 \
+    --svq 1 \
+    --wFFN 0 \
+    --num_codebook 2 \
+    --codebook_size 512 \
+    --gpu 1 \
+    --bias \
+    --from_scrach \
+    --use_residual 1 \
+    --use_flow_matching \
+    --fm_use_sde \
+    --fm_sde_noise 0.1 \
+    --fm_sigma_min 0.001 \
+    --fm_sigma_max 0.65 \
+    --fm_recon_weight 0.4 \
+    --fm_ode_steps 50 \
+    --fm_ode_method 'rk4' \
+    --fm_n_samples 100 \
+    --learning_rate 0.0005 \
+    2>&1 | tee logs/traffic_sota_best2.log
+
+
 
 echo ""
 echo "========================================"
-echo "✓ Weather CRPSsum优化版 训练完成！"
+echo "✓ Traffic SOTA探索完成！"
+echo "当前最优: MAE=0.295, MSE=0.490, CRPS=0.226, CRPSsum=0.208"
 echo "========================================"

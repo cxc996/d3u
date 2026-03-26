@@ -18,8 +18,8 @@ import os
 import time
 import gc
 import math
+from datetime import datetime
 import CRPS.CRPS as pscore
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
         
 def ccc(id, pred, true):
     res_box = np.zeros(len(true))
@@ -59,6 +59,14 @@ def calculate_crps_worker(args):
         return np.mean(all_res, axis=0).mean()
     else:
         return all_res
+
+
+def format_duration(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = seconds - hours * 3600 - minutes * 60
+    return f"{hours:02d}:{minutes:02d}:{secs:05.2f}"
 
 
 class Exp_Main(Exp_Basic):
@@ -150,6 +158,8 @@ class Exp_Main(Exp_Basic):
         self.model.eval()
         self.cond_pred_model.eval()
         
+        print(f"[DEBUG vali] Starting vali, loader length: {len(vali_loader)}")
+        
         with torch.no_grad():
             for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(vali_loader):
                 batch_x = batch_x.float().to(self.device)
@@ -227,11 +237,16 @@ class Exp_Main(Exp_Basic):
                 loss = loss.detach().cpu()
                 total_loss.append(loss)
         
+        print(f"[DEBUG vali] total_loss list length: {len(total_loss)}")
         total_loss = np.average(total_loss)
         self.model.train()
         return total_loss
 
     def train(self, setting):
+        train_start_wall = time.time()
+        train_start_dt = datetime.now()
+        print(f"[TIME] Train Start: {train_start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+
         train_data, train_loader = self._get_data(flag='train')
         vali_data, vali_loader = self._get_data(flag='val')
         test_data, test_loader = self._get_data(flag='test')
@@ -248,20 +263,8 @@ class Exp_Main(Exp_Basic):
         train_steps = len(train_loader)
         early_stopping = EarlyStopping(patience=self.args.patience, verbose=True)
         model_optim = self._select_optimizer()
-        
-        # ===== 改进 1: 使用余弦退火学习率 =====
-        scheduler = CosineAnnealingWarmRestarts(
-            model_optim, 
-            T_0=10,            # 每10个epoch重启
-            T_mult=2,          # 周期倍增
-            eta_min=1e-6
-        )
-        
         criterion = self._select_criterion()
-        
-        # ===== 改进 2: Gradient Clipping =====
-        max_grad_norm = 1.0
-        
+
         if self.args.use_amp:
             scaler = torch.cuda.amp.GradScaler()
 
@@ -413,25 +416,11 @@ class Exp_Main(Exp_Basic):
 
                 if self.args.use_amp:
                     scaler.scale(loss).backward()
-                    # ===== 改进 4: 添加梯度裁剪 =====
-                    scaler.unscale_(model_optim)
-                    torch.nn.utils.clip_grad_norm_(
-                        list(self.model.parameters()) + list(self.cond_pred_model.parameters()),
-                        max_grad_norm
-                    )
                     scaler.step(model_optim)
                     scaler.update()
                 else:
                     loss.backward()
-                    # ===== 改进 5: 添加梯度裁剪 =====
-                    torch.nn.utils.clip_grad_norm_(
-                        list(self.model.parameters()) + list(self.cond_pred_model.parameters()),
-                        max_grad_norm
-                    )
                     model_optim.step()
-                
-                # ===== 改进 6: 更新学习率调度器 =====
-                scheduler.step(epoch + i / train_steps)
 
             print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
             train_loss = np.average(train_loss)
@@ -442,23 +431,6 @@ class Exp_Main(Exp_Basic):
                 epoch + 1, train_steps, train_loss, vali_loss, test_loss))
 
             early_stopping(vali_loss, self.model, path)
-            
-            # 同时保存Condition Model到pretrain_checkpoints (用于后续训练)
-            if self.args.from_scrach:
-                pretrain_save_path = os.path.join(
-                    self.args.pretrain_checkpoints, 
-                    self.args.model,
-                    'decomposition' if self.args.decomposition else 'all',
-                    self.args.data_name,
-                    str(self.args.pred_len)
-                )
-                if not os.path.exists(pretrain_save_path):
-                    os.makedirs(pretrain_save_path)
-                
-                # 保存condition model的权重
-                pretrain_model_path = os.path.join(pretrain_save_path, 'checkpoint.pth')
-                torch.save(self.cond_pred_model.state_dict(), pretrain_model_path)
-                print(f'[INFO] Condition Model saved to: {pretrain_model_path}')
 
             if math.isnan(train_loss):
                 break
@@ -466,6 +438,15 @@ class Exp_Main(Exp_Basic):
             if early_stopping.early_stop:
                 print("Early stopping")
                 break
+
+        train_total_seconds = time.time() - train_start_wall
+        train_end_dt = datetime.now()
+        epochs_ran = epoch + 1 if "epoch" in locals() else 0
+        print(f"[TIME] Train End: {train_end_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"[TIME] Train Total: {train_total_seconds:.3f}s ({format_duration(train_total_seconds)})")
+        if epochs_ran > 0:
+            avg_epoch_seconds = train_total_seconds / epochs_ran
+            print(f"[TIME] Avg Epoch: {avg_epoch_seconds:.3f}s ({format_duration(avg_epoch_seconds)})")
 
         return self.model
 
@@ -479,6 +460,10 @@ class Exp_Main(Exp_Basic):
         return batch_crps
 
     def test(self, setting, test=0):
+        test_start_wall = time.time()
+        test_start_dt = datetime.now()
+        print(f"[TIME] Test Start: {test_start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+
         def exact_y_0(config, config_diff, y_tile_seq):
             """Store generated y from a mini-batch to the array of corresponding time step."""
             y_0 = y_tile_seq.reshape(-1, int(config_diff.testing.n_z_samples / config_diff.testing.n_z_samples_depart),
@@ -558,14 +543,14 @@ class Exp_Main(Exp_Basic):
                             x0_base, enc_out,
                             n_samples=n_samples,
                             method=self.args.fm_ode_method,
-                            add_noise=True  # 关键：启用噪声确保样本多样性
+                            add_noise=self.args.fm_add_noise  # 由脚本控制 ODE 额外噪声
                         )
                     else:
                         all_samples = self.model.module.flow_model.sample_multiple(
                             x0_base, enc_out,
                             n_samples=n_samples,
                             method=self.args.fm_ode_method,
-                            add_noise=True
+                            add_noise=self.args.fm_add_noise
                         )
                     
                     # all_samples: [n_samples, B, T, D]
@@ -675,6 +660,14 @@ class Exp_Main(Exp_Basic):
         print('Model Type: {}'.format('Flow Matching' if self.use_flow_matching else 'Diffusion'))
         print('NT metrc: CRPS:{:.4f}'.format(avg_crps))
         print('NT metrc: mse:{:.4f}, mae:{:.4f} '.format(mse_total, mae_total))
+
+        test_total_seconds = time.time() - test_start_wall
+        test_end_dt = datetime.now()
+        print(f"[TIME] Test End: {test_end_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"[TIME] Test Total: {test_total_seconds:.3f}s ({format_duration(test_total_seconds)})")
+        if len(test_loader) > 0:
+            avg_batch_seconds = test_total_seconds / len(test_loader)
+            print(f"[TIME] Avg Test Batch: {avg_batch_seconds:.3f}s ({format_duration(avg_batch_seconds)})")
         
         preds = np.concatenate(preds, axis=0)
         trues = np.concatenate(trues, axis=0)

@@ -5,6 +5,16 @@ from model9_NS_transformer.exp.exp_main import Exp_Main
 import random
 import numpy as np
 import setproctitle
+import time
+from datetime import datetime
+
+
+def format_duration(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = seconds - hours * 3600 - minutes * 60
+    return f"{hours:02d}:{minutes:02d}:{secs:05.2f}"
 
 if __name__ == '__main__':
     setproctitle.setproctitle('D3U_thread')
@@ -198,12 +208,15 @@ if __name__ == '__main__':
                        help='number of departure samples for flow matching')
     
         # ← 新增：添加噪声控制参数
-    parser.add_argument('--fm_add_noise', action='store_true', default=True,
-                    help='add noise during flow matching sampling (improves CRPS)')
-    parser.add_argument('--fm_init_noise_scale', type=float, default=0.3,
-                    help='scale of initial noise in flow matching sampling')
+    parser.add_argument('--fm_add_noise', dest='fm_add_noise', action='store_true',
+                    help='inject additional stochastic noise during FM ODE integration')
+    parser.add_argument('--no_fm_add_noise', dest='fm_add_noise', action='store_false',
+                    help='disable additional stochastic noise during FM ODE integration')
+    parser.set_defaults(fm_add_noise=False)
+    parser.add_argument('--fm_init_noise_scale', type=float, default=0.0,
+                    help='extra initial-noise scale when fm_add_noise is enabled')
     parser.add_argument('--fm_step_noise_scale', type=float, default=1.0,
-                    help='scale of step noise in flow matching sampling')
+                    help='extra per-step noise scale when fm_add_noise is enabled')
     
     # ===== SDE参数（参考TimeFlow）=====
     parser.add_argument('--fm_use_sde', action='store_true', default=False,
@@ -306,6 +319,10 @@ if __name__ == '__main__':
                 args.distil,
                 args.des, ii)
 
+            run_start = time.time()
+            run_start_dt = datetime.now()
+            print(f"[TIME] Run {ii + 1}/{args.itr} Start: {run_start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+
             exp = Exp(args)  # set experiments
             print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
             exp.train(setting)
@@ -317,6 +334,11 @@ if __name__ == '__main__':
             if args.do_predict:
                 print('>>>>>>>predicting : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
                 exp.predict(setting, True)
+
+            run_total = time.time() - run_start
+            run_end_dt = datetime.now()
+            print(f"[TIME] Run {ii + 1}/{args.itr} End: {run_end_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+            print(f"[TIME] Run {ii + 1}/{args.itr} Total: {run_total:.3f}s ({format_duration(run_total)})")
 
             torch.cuda.empty_cache()
     else:
@@ -345,7 +367,13 @@ if __name__ == '__main__':
                                                                                                       args.distil,
                                                                                                       args.des, ii)
 
+        run_start = time.time()
+        run_start_dt = datetime.now()
+        print(f"[TIME] Test-Only Run Start: {run_start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+
         exp = Exp(args)  # set experiments
         print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
         exp.test(setting, test=1)
+        run_total = time.time() - run_start
+        print(f"[TIME] Test-Only Run Total: {run_total:.3f}s ({format_duration(run_total)})")
         torch.cuda.empty_cache()

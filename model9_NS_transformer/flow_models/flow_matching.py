@@ -50,8 +50,13 @@ class ConditionalFlowMatching(nn.Module):
         
         # 概率预测参数
         self.num_samples = getattr(configs, 'fm_num_samples', 50)
+
+        # ===== ODE 额外噪声参数（与 SDE 解耦）=====
+        self.add_noise = getattr(configs, 'fm_add_noise', False)
+        self.init_noise_scale = getattr(configs, 'fm_init_noise_scale', 0.0)
+        self.step_noise_scale = getattr(configs, 'fm_step_noise_scale', 1.0)
         
-        # ===== SDE 参数（只在采样时使用）=====
+        # ===== SDE 参数（路径级随机性）=====
         self.use_sde = getattr(configs, 'fm_use_sde', False)
         self.sde_noise = getattr(configs, 'fm_sde_noise', 0.1)
         
@@ -68,6 +73,9 @@ class ConditionalFlowMatching(nn.Module):
         print(f'  - Reconstruction weight: {self.recon_weight}')
         print(f'  - ODE steps: {self.ode_steps}')
         print(f'  - Num samples: {self.num_samples}')
+        print(f'  - Add ODE noise: {self.add_noise}')
+        print(f'  - Init noise scale: {self.init_noise_scale}')
+        print(f'  - Step noise scale: {self.step_noise_scale}')
         print(f'  - TimeFlow alpha: {self.alpha}')
         print(f'  - Time scalar: {self.time_scalar}')
     
@@ -197,7 +205,7 @@ class ConditionalFlowMatching(nn.Module):
             n_samples = self.num_samples
         
         if add_noise is None:
-            add_noise = self.use_sde
+            add_noise = self.add_noise
         
         all_samples = []
         for _ in range(n_samples):
@@ -210,6 +218,10 @@ class ConditionalFlowMatching(nn.Module):
             else:
                 # 固定 sigma 模式
                 z0 = x0 + self.base_sigma * torch.randn_like(x0)
+
+            # ODE 额外初始噪声（与 SDE 独立）
+            if add_noise and self.init_noise_scale > 0:
+                z0 = z0 + torch.randn_like(z0) * self.init_noise_scale
             
             if method == 'euler':
                 sample, _ = self._sample_euler_internal(z0, cond, add_noise=add_noise)
@@ -244,10 +256,15 @@ class ConditionalFlowMatching(nn.Module):
             velocity = self.velocity_net(x_t, t_tensor, cond)
             x_t = x_t + dt * velocity
             
-            # ===== SDE 扩散项（只在采样时加）=====
-            if add_noise and self.use_sde:
-                noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
-                x_t = x_t + noise
+            # ===== ODE 额外路径噪声（与 SDE 独立）=====
+            if add_noise and self.step_noise_scale > 0 and i < len(t_shifted) - 2:
+                ode_noise = torch.randn_like(x_t) * self.step_noise_scale * torch.sqrt(torch.abs(dt))
+                x_t = x_t + ode_noise
+
+            # ===== SDE 路径级噪声（与 add_noise 解耦）=====
+            if self.use_sde:
+                sde_noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
+                x_t = x_t + sde_noise
             
             trajectory.append(x_t.cpu())
         
@@ -282,9 +299,13 @@ class ConditionalFlowMatching(nn.Module):
             
             x_t = x_t + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
             
-            if add_noise and self.use_sde:
-                noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
-                x_t = x_t + noise
+            if add_noise and self.step_noise_scale > 0 and i < len(t_shifted) - 2:
+                ode_noise = torch.randn_like(x_t) * self.step_noise_scale * torch.sqrt(torch.abs(dt))
+                x_t = x_t + ode_noise
+
+            if self.use_sde:
+                sde_noise = torch.randn_like(x_t) * self.sde_noise * torch.sqrt(torch.abs(dt))
+                x_t = x_t + sde_noise
             
             trajectory.append(x_t.cpu())
         
@@ -294,7 +315,7 @@ class ConditionalFlowMatching(nn.Module):
     def sample_euler(self, x0, cond, n_steps=None, add_noise=None):
         """Euler 采样（兼容旧接口）"""
         if add_noise is None:
-            add_noise = self.use_sde
+            add_noise = self.add_noise
         
         if self.use_sigma_schedule:
             z0 = self.sigma_max * torch.randn_like(x0)
@@ -307,7 +328,7 @@ class ConditionalFlowMatching(nn.Module):
     def sample_rk4(self, x0, cond, n_steps=None, add_noise=None):
         """RK4 采样（兼容旧接口）"""
         if add_noise is None:
-            add_noise = self.use_sde
+            add_noise = self.add_noise
         
         if self.use_sigma_schedule:
             z0 = self.sigma_max * torch.randn_like(x0)

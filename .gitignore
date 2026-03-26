@@ -2,6 +2,9 @@
 *.npy
 test_results/
 results/
+checkpoints/
+pretrain_checkpoints/
+dataset/
 
 # Python相关
 __pycache__/
