@@ -3,17 +3,27 @@
 set -euo pipefail
 
 # Total comparison script:
-# Diffusion vs FM(ODE) vs FM(ODE+Noise) vs FM(SDE) on D3U, with baseline-style dataset hyper-params.
+# Diffusion vs FM(ODE) vs FM(ODE+Noise) vs FM(SDE)
+# vs CP-WRFM(ODE, whiten-only single loss) vs CP-WRFM(SDE-only, whiten-only single loss) on D3U,
+# with baseline-style dataset hyper-params.
+# This script is the single-loss comparison.
+# FM uses fm_recon_weight=0; CP-WRFM uses recon/prior/point weights all set to 0.
+# CP-WRFM joint-loss comparisons are kept in 2021_joint_loss.sh.
 #
 # Datasets:
 #   ETTm1, ETTm2, ECL, Solar, traffic, weather
 #
 # Usage:
-#   bash all_datasets_strict_baseline_style_diff_fm_sde.sh [GPU_ID]
+#   bash 2021.sh [GPU_ID]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
+# Physical GPU selection:
+# Use the first script arg as physical GPU id (0-based).
+# After CUDA_VISIBLE_DEVICES remap, always use logical gpu 0 inside PyTorch.
+PHYS_GPU_ID="${1:-0}"
+export CUDA_VISIBLE_DEVICES="${PHYS_GPU_ID}"
 GPU_ID="0"
 RANDOM_SEED=2021
 SEQ_LEN=96
@@ -29,13 +39,15 @@ FAIR_FM_ODE_STEPS=20
 FAIR_FM_N_SAMPLES=100
 FAIR_FM_N_SAMPLES_DEPART=1
 
-# Backbone-only fair comparison:
-# 1: compare only Diffusion vs FM(ODE-no-noise), and force FM recon weight to 0
-# 0: run all FM variants with per-dataset fm_recon_weight
-COMPARE_BACKBONE_ONLY=1
+# Single-loss comparison:
+# Force FM recon weight to 0, and CP-WRFM prior/point weights to 0.
+FORCE_SINGLE_LOSS=1
 FAIR_FM_RECON_WEIGHT=0.0
+CP_SINGLE_PRIOR_LOSS_WEIGHT=0.0
+CP_SINGLE_POINT_LOSS_WEIGHT=0.0
+CP_SIGMA_FLOOR=0.03
 
-LOG_DIR="logs/strict_baseline_style_all_with_sde"
+LOG_DIR="logs/strict_baseline_style_single_loss_cpwrfm"
 mkdir -p "${LOG_DIR}"
 
 run_triplet() {
@@ -64,7 +76,7 @@ run_triplet() {
     local FM_SDE_NOISE="${23}"
 
     local EFFECTIVE_FM_RECON_WEIGHT="${FM_RECON_WEIGHT}"
-    if [[ "${COMPARE_BACKBONE_ONLY}" == "1" ]]; then
+    if [[ "${FORCE_SINGLE_LOSS}" == "1" ]]; then
         EFFECTIVE_FM_RECON_WEIGHT="${FAIR_FM_RECON_WEIGHT}"
     fi
 
@@ -114,21 +126,69 @@ run_triplet() {
         --gpu "${GPU_ID}"
     )
 
-    echo "===== [${DATASET_TAG}] 1/4 Diffusion ====="
-    python3 -u ../../../runner9_NS_transformer.py \
-        "${COMMON_ARGS[@]}" \
-        --model_id "${MODEL_ID_BASE}_diff" \
-        --timesteps 100 \
-        --type_sampler DPM_solver \
-        --DPMsolver_step "${FAIR_DPM_STEPS}" \
-        --parameterization x_start \
-        2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_diff_${SEQ_LEN}_${PRED_LEN}_2021.log"
+    # echo "===== [${DATASET_TAG}] 1/6 Diffusion ====="
+    # python3 -u ../../../runner9_NS_transformer.py \
+    #     "${COMMON_ARGS[@]}" \
+    #     --model_id "${MODEL_ID_BASE}_diff" \
+    #     --timesteps 100 \
+    #     --type_sampler DPM_solver \
+    #     --DPMsolver_step "${FAIR_DPM_STEPS}" \
+    #     --parameterization x_start \
+    #     2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_diff_${SEQ_LEN}_${PRED_LEN}_2021.log"
 
-    echo "===== [${DATASET_TAG}] 2/4 FM (ODE, no extra noise) ====="
+    # echo "===== [${DATASET_TAG}] 2/6 FM (ODE, no extra noise) ====="
+    # python3 -u ../../../runner9_NS_transformer.py \
+    #     "${COMMON_ARGS[@]}" \
+    #     --model_id "${MODEL_ID_BASE}_fm" \
+    #     --use_flow_matching \
+    #     --no_fm_add_noise \
+    #     --fm_ode_method "${FM_ODE_METHOD}" \
+    #     --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
+    #     --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
+    #     --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
+    #     --fm_sigma_min "${FM_SIGMA_MIN}" \
+    #     --fm_sigma_max "${FM_SIGMA_MAX}" \
+    #     --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
+    #     2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_${SEQ_LEN}_${PRED_LEN}_2021.log"
+
+    # echo "===== [${DATASET_TAG}] 3/6 FM (ODE + Noise) ====="
+    # python3 -u ../../../runner9_NS_transformer.py \
+    #     "${COMMON_ARGS[@]}" \
+    #     --model_id "${MODEL_ID_BASE}_fm_noise" \
+    #     --use_flow_matching \
+    #     --fm_add_noise \
+    #     --fm_ode_method "${FM_ODE_METHOD}" \
+    #     --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
+    #     --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
+    #     --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
+    #     --fm_sigma_min "${FM_SIGMA_MIN}" \
+    #     --fm_sigma_max "${FM_SIGMA_MAX}" \
+    #     --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
+    #     2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_noise_${SEQ_LEN}_${PRED_LEN}_2021.log"
+
+    # echo "===== [${DATASET_TAG}] 4/6 FM (SDE) ====="
+    # python3 -u ../../../runner9_NS_transformer.py \
+    #     "${COMMON_ARGS[@]}" \
+    #     --model_id "${MODEL_ID_BASE}_fm_sde" \
+    #     --use_flow_matching \
+    #     --fm_add_noise \
+    #     --fm_use_sde \
+    #     --fm_sde_noise "${FM_SDE_NOISE}" \
+    #     --fm_ode_method "${FM_ODE_METHOD}" \
+    #     --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
+    #     --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
+    #     --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
+    #     --fm_sigma_min "${FM_SIGMA_MIN}" \
+    #     --fm_sigma_max "${FM_SIGMA_MAX}" \
+    #     --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
+    #     2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_sde_${SEQ_LEN}_${PRED_LEN}_2021.log"
+
+    echo "===== [${DATASET_TAG}] 5/6 CP-WRFM (ODE, whiten-only single loss) ====="
     python3 -u ../../../runner9_NS_transformer.py \
         "${COMMON_ARGS[@]}" \
-        --model_id "${MODEL_ID_BASE}_fm" \
+        --model_id "${MODEL_ID_BASE}_cpwrfm_single" \
         --use_flow_matching \
+        --use_cond_prior_flow \
         --no_fm_add_noise \
         --fm_ode_method "${FM_ODE_METHOD}" \
         --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
@@ -137,43 +197,31 @@ run_triplet() {
         --fm_sigma_min "${FM_SIGMA_MIN}" \
         --fm_sigma_max "${FM_SIGMA_MAX}" \
         --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
-        2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_${SEQ_LEN}_${PRED_LEN}_2021.log"
+        --prior_loss_weight "${CP_SINGLE_PRIOR_LOSS_WEIGHT}" \
+        --point_loss_weight "${CP_SINGLE_POINT_LOSS_WEIGHT}" \
+        --prior_sigma_floor "${CP_SIGMA_FLOOR}" \
+        2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_cpwrfm_single_${SEQ_LEN}_${PRED_LEN}_2021.log"
 
-    if [[ "${COMPARE_BACKBONE_ONLY}" != "1" ]]; then
-        echo "===== [${DATASET_TAG}] 3/4 FM (ODE + Noise) ====="
-        python3 -u ../../../runner9_NS_transformer.py \
-            "${COMMON_ARGS[@]}" \
-            --model_id "${MODEL_ID_BASE}_fm_noise" \
-            --use_flow_matching \
-            --fm_add_noise \
-            --fm_ode_method "${FM_ODE_METHOD}" \
-            --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
-            --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
-            --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
-            --fm_sigma_min "${FM_SIGMA_MIN}" \
-            --fm_sigma_max "${FM_SIGMA_MAX}" \
-            --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
-            2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_noise_${SEQ_LEN}_${PRED_LEN}_2021.log"
-
-        echo "===== [${DATASET_TAG}] 4/4 FM (SDE) ====="
-        python3 -u ../../../runner9_NS_transformer.py \
-            "${COMMON_ARGS[@]}" \
-            --model_id "${MODEL_ID_BASE}_fm_sde" \
-            --use_flow_matching \
-            --fm_add_noise \
-            --fm_use_sde \
-            --fm_sde_noise "${FM_SDE_NOISE}" \
-            --fm_ode_method "${FM_ODE_METHOD}" \
-            --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
-            --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
-            --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
-            --fm_sigma_min "${FM_SIGMA_MIN}" \
-            --fm_sigma_max "${FM_SIGMA_MAX}" \
-            --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
-            2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_fm_sde_${SEQ_LEN}_${PRED_LEN}_2021.log"
-    else
-        echo "===== [${DATASET_TAG}] Skip FM+Noise and FM+SDE in backbone-only mode ====="
-    fi
+    echo "===== [${DATASET_TAG}] 6/6 CP-WRFM (SDE-only, whiten-only single loss) ====="
+    python3 -u ../../../runner9_NS_transformer.py \
+        "${COMMON_ARGS[@]}" \
+        --model_id "${MODEL_ID_BASE}_cpwrfm_sde_single" \
+        --use_flow_matching \
+        --use_cond_prior_flow \
+        --no_fm_add_noise \
+        --fm_use_sde \
+        --fm_sde_noise "${FM_SDE_NOISE}" \
+        --fm_ode_method "${FM_ODE_METHOD}" \
+        --fm_ode_steps "${FAIR_FM_ODE_STEPS}" \
+        --fm_n_samples "${FAIR_FM_N_SAMPLES}" \
+        --fm_n_samples_depart "${FAIR_FM_N_SAMPLES_DEPART}" \
+        --fm_sigma_min "${FM_SIGMA_MIN}" \
+        --fm_sigma_max "${FM_SIGMA_MAX}" \
+        --fm_recon_weight "${EFFECTIVE_FM_RECON_WEIGHT}" \
+        --prior_loss_weight "${CP_SINGLE_PRIOR_LOSS_WEIGHT}" \
+        --point_loss_weight "${CP_SINGLE_POINT_LOSS_WEIGHT}" \
+        --prior_sigma_floor "${CP_SIGMA_FLOOR}" \
+        2>&1 | tee "${LOG_DIR}/${DATASET_TAG}_cpwrfm_sde_single_${SEQ_LEN}_${PRED_LEN}_2021.log"
 }
 
 
@@ -260,7 +308,7 @@ run_triplet \
     1 256 \
     "euler" 0.001 0.8 0.2 0.10
 
-if [[ "${COMPARE_BACKBONE_ONLY}" == "1" ]]; then
-    echo "Done (backbone-only fair comparison). FM recon weight forced to ${FAIR_FM_RECON_WEIGHT}."
+if [[ "${FORCE_SINGLE_LOSS}" == "1" ]]; then
+    echo "Done (single-loss comparison). FM recon / CP prior / CP point weights are forced to 0."
 fi
 echo "Done. Logs are in scripts/SVQ/exp_study/${LOG_DIR}/"

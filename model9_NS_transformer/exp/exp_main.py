@@ -70,10 +70,15 @@ def format_duration(seconds):
 
 
 class Exp_Main(Exp_Basic):
+    @staticmethod
+    def _safe_torch_load(path):
+        return torch.load(path, map_location='cpu')
+
     def __init__(self, args):
         # 第1步：定义关键属性（必须在super之前）
         self.use_residual = bool(args.use_residual)
         self.use_flow_matching = getattr(args, 'use_flow_matching', False)
+        self.use_cond_prior_flow = getattr(args, 'use_cond_prior_flow', False)
         
         # 第2步：调用父类初始化
         super(Exp_Main, self).__init__(args)
@@ -89,6 +94,7 @@ class Exp_Main(Exp_Basic):
         print('=' * 60)
         print(f'[CONFIG] Model Type: {"Flow Matching" if self.use_flow_matching else "Diffusion Model"}')
         print(f'[CONFIG] use_residual: {self.use_residual}')
+        print(f'[CONFIG] use_cond_prior_flow: {self.use_cond_prior_flow}')
         print(f'[CONFIG] Prediction Mode: {"Residual Learning" if self.use_residual else "Direct Prediction"}')
         if self.use_flow_matching:
             print(f'[CONFIG] FM ODE Steps: {args.fm_ode_steps}')
@@ -122,7 +128,7 @@ class Exp_Main(Exp_Basic):
         print(best_condition_model_path)
 
         if self.args.from_scrach == False:
-            cond_pred_model.load_state_dict(torch.load(best_condition_model_path, map_location=self.device))
+            cond_pred_model.load_state_dict(self._safe_torch_load(best_condition_model_path))
             
             if self.args.cond_pred_model_requires_grad:
                 for param in cond_pred_model.parameters():
@@ -194,7 +200,10 @@ class Exp_Main(Exp_Basic):
                 # ===== 修改开始：Flow Matching 验证 =====
                 if self.use_flow_matching:
                     # 流匹配验证
-                    if self.use_residual:
+                    if self.use_cond_prior_flow:
+                        x0 = torch.zeros_like(batch_y)
+                        x1 = batch_y - y_T_mean
+                    elif self.use_residual:
                         x0 = torch.zeros_like(batch_y)
                         x1 = y_0
                     else:
@@ -212,6 +221,9 @@ class Exp_Main(Exp_Basic):
                     
                     # ← 修改：使用组合损失
                     loss = loss_dict['total_loss']
+                    if self.use_cond_prior_flow and getattr(self.args, 'point_loss_weight', 0.0) > 0:
+                        point_loss = criterion(y_T_mean, batch_y)
+                        loss = loss + self.args.point_loss_weight * point_loss
                 # ===== 修改结束 =====
                     
                 else:
@@ -352,7 +364,10 @@ class Exp_Main(Exp_Basic):
                 # ===== Flow Matching 训练 =====
                 if self.use_flow_matching:
                     # 流匹配训练
-                    if self.use_residual:
+                    if self.use_cond_prior_flow:
+                        x0 = torch.zeros_like(batch_y)
+                        x1 = batch_y - y_T_mean
+                    elif self.use_residual:
                         x0 = torch.zeros_like(batch_y)
                         x1 = y_0
                     else:
@@ -370,15 +385,29 @@ class Exp_Main(Exp_Basic):
                     
                     # 使用组合损失
                     loss = loss_dict['total_loss']
+                    point_loss = torch.tensor(0.0, device=self.device)
+                    if self.use_cond_prior_flow and getattr(self.args, 'point_loss_weight', 0.0) > 0:
+                        point_loss = criterion(y_T_mean, batch_y)
+                        loss = loss + self.args.point_loss_weight * point_loss
                     
                     # ===== 修复：打印 avg_sigma 而不是 v_reg =====
                     if (i + 1) % 100 == 0:
-                        print("\titers: {0}, epoch: {1} | total_loss: {2:.7f} | v_loss: {3:.7f} | r_loss: {4:.7f} | sigma: {5:.4f}".format(
-                            i + 1, epoch + 1, 
-                            loss.item(), 
-                            loss_dict['velocity_loss'],
-                            loss_dict['recon_loss'],
-                            loss_dict['avg_sigma']))
+                        if self.use_cond_prior_flow:
+                            print("\titers: {0}, epoch: {1} | total_loss: {2:.7f} | v_loss: {3:.7f} | r_loss: {4:.7f} | prior_nll: {5:.7f} | p_loss: {6:.7f} | sigma: {7:.4f}".format(
+                                i + 1, epoch + 1,
+                                loss.item(),
+                                loss_dict['velocity_loss'],
+                                loss_dict['recon_loss'],
+                                loss_dict.get('prior_nll_loss', 0.0),
+                                point_loss.item(),
+                                loss_dict['avg_sigma']))
+                        else:
+                            print("\titers: {0}, epoch: {1} | total_loss: {2:.7f} | v_loss: {3:.7f} | r_loss: {4:.7f} | sigma: {5:.4f}".format(
+                                i + 1, epoch + 1,
+                                loss.item(),
+                                loss_dict['velocity_loss'],
+                                loss_dict['recon_loss'],
+                                loss_dict['avg_sigma']))
                         speed = (time.time() - time_now) / iter_count
                         left_time = speed * ((self.args.train_epochs - epoch) * train_steps - i)
                         print('\tspeed: {:.4f}s/iter; left time: {:.4f}s'.format(speed, left_time))
@@ -475,7 +504,7 @@ class Exp_Main(Exp_Basic):
         if test:
             print('loading model')
             self.model.load_state_dict(
-                torch.load(os.path.join('checkpoints/' + setting, 'checkpoint.pth'), map_location=self.device))
+                self._safe_torch_load(os.path.join('checkpoints/' + setting, 'checkpoint.pth')))
             
             condition_path = os.path.join(self.args.pretrain_checkpoints, self.args.model)
             if self.args.decomposition:
@@ -487,7 +516,7 @@ class Exp_Main(Exp_Basic):
        
             print(best_condition_model_path)
             
-            self.cond_pred_model.load_state_dict(torch.load(best_condition_model_path, map_location=self.device))
+            self.cond_pred_model.load_state_dict(self._safe_torch_load(best_condition_model_path))
             self.cond_pred_model = self.cond_pred_model.to(self.device)
         
         preds = []
@@ -522,6 +551,8 @@ class Exp_Main(Exp_Basic):
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
  
                 y_T_mean, _, enc_out = self.cond_pred_model(batch_x, None, dec_inp, None)
+                if self.args.use_pretraining_condition:
+                    enc_out = y_T_mean
 
                 gen_y_box = []
                 gen_y_bias_box = []
@@ -532,7 +563,7 @@ class Exp_Main(Exp_Basic):
                     n_samples = getattr(self.args, 'fm_n_samples', 50)
                     
                     # 准备初始状态
-                    if self.use_residual:
+                    if self.use_cond_prior_flow or self.use_residual:
                         x0_base = torch.zeros_like(y_T_mean)
                     else:
                         x0_base = y_T_mean
@@ -557,7 +588,7 @@ class Exp_Main(Exp_Basic):
                     # 转换为原始格式: [B, n_samples, T, D]
                     all_samples = all_samples.transpose(0, 1)
                     
-                    if self.use_residual:
+                    if self.use_cond_prior_flow or self.use_residual:
                         # 残差模式：加上均值
                         y_bias = all_samples  # 残差部分
                         y_final = all_samples + y_T_mean.unsqueeze(1)  # 加上均值

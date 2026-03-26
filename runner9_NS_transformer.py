@@ -230,6 +230,24 @@ if __name__ == '__main__':
     # ✅ 添加条件损失权重参数
     parser.add_argument('--cond_loss_weight', type=float, default=0.1, help='weight for condition prediction loss')
 
+    # ===== Conditional-Prior Whitened Residual FM =====
+    parser.add_argument('--use_cond_prior_flow', action='store_true', default=False,
+                       help='enable conditional-prior whitened residual flow matching')
+    parser.add_argument('--prior_hidden', type=int, default=128,
+                       help='hidden size for prior scale head')
+    parser.add_argument('--prior_sigma_floor', type=float, default=0.03,
+                       help='minimum predicted sigma for conditional prior')
+    parser.add_argument('--prior_sigma_ceiling', type=float, default=5.0,
+                       help='maximum predicted sigma for conditional prior; <=0 disables clamp')
+    parser.add_argument('--prior_loss_weight', type=float, default=0.05,
+                       help='weight for conditional prior nll regularization')
+    parser.add_argument('--point_loss_weight', type=float, default=0.1,
+                       help='weight for condition point prediction loss in joint training')
+    parser.add_argument('--fm_use_weighted_loss', action='store_true', default=False,
+                       help='use horizon-aware weighted losses in flow matching')
+    parser.add_argument('--fm_horizon_weight_lambda', type=float, default=0.0,
+                       help='strength of linear horizon weighting')
+
 
     # ===== MoM (Mixture of Moments) 专用参数 =====
     parser.add_argument('--use_parallel_mom', type=int, default=0,
