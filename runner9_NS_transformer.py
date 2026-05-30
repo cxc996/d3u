@@ -143,6 +143,16 @@ if __name__ == '__main__':
     parser.add_argument('--loss', type=str, default='mse', help='loss function')
     parser.add_argument('--lradj', type=str, default='type1', help='adjust learning rate')
     parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
+    parser.add_argument('--benchmark_only', action='store_true',
+                        help='run test-only benchmark and skip metric computation')
+    parser.add_argument('--bench_warmup', type=int, default=20,
+                        help='number of warmup batches excluded from benchmark timing')
+    parser.add_argument('--bench_max_steps', type=int, default=100,
+                        help='max timed benchmark batches after warmup; <=0 means use all')
+    parser.add_argument('--bench_skip_last', type=int, default=1,
+                        help='skip last incomplete batch for fair benchmark (1 yes, 0 no)')
+    parser.add_argument('--bench_sync_cuda', type=int, default=1,
+                        help='synchronize CUDA around timing (1 yes, 0 no)')
 
     # GPU
     parser.add_argument('--use_gpu', type=bool, default=True, help='use gpu')
@@ -266,12 +276,24 @@ if __name__ == '__main__':
     np.random.seed(fix_seed)
 
     if args.use_gpu:
-        if args.use_multi_gpu:
+        cuda_count = torch.cuda.device_count()
+        if cuda_count <= 0:
+            print('[WARN] args.use_gpu=True but no CUDA device is visible. Falling back to CPU.')
+            args.use_gpu = False
+        elif args.use_multi_gpu:
             args.devices = args.devices.replace(' ', '')
-            device_ids = args.devices.split(',')
-            args.device_ids = [int(id_) for id_ in device_ids]
+            device_ids = [int(id_) for id_ in args.devices.split(',')]
+            valid_device_ids = [id_ for id_ in device_ids if 0 <= id_ < cuda_count]
+            if len(valid_device_ids) == 0:
+                print(f'[WARN] No valid GPU ids in --devices={args.devices}; falling back to cuda:0.')
+                valid_device_ids = [0]
+            args.device_ids = valid_device_ids
             args.gpu = args.device_ids[0]
         else:
+            if args.gpu < 0 or args.gpu >= cuda_count:
+                print(f'[WARN] Requested --gpu {args.gpu}, but only {cuda_count} CUDA device(s) available. '
+                      f'Falling back to --gpu 0.')
+                args.gpu = 0
             torch.cuda.set_device(args.gpu)
 
     print('Args in experiment:')
@@ -347,5 +369,5 @@ if __name__ == '__main__':
 
         exp = Exp(args)  # set experiments
         print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-        exp.test(setting, test=1)
+        exp.test(setting, test=1, benchmark_only=args.benchmark_only)
         torch.cuda.empty_cache()

@@ -489,7 +489,7 @@ class Exp_Main(Exp_Basic):
         batch_crps = np.sum(crps_values)
         return batch_crps
 
-    def test(self, setting, test=0):
+    def test(self, setting, test=0, benchmark_only=False):
         def exact_y_0(config, config_diff, y_tile_seq):
             """Store generated y from a mini-batch to the array of corresponding time step."""
             y_0 = y_tile_seq.reshape(-1, int(config_diff.testing.n_z_samples / config_diff.testing.n_z_samples_depart),
@@ -516,8 +516,21 @@ class Exp_Main(Exp_Basic):
             self.cond_pred_model.load_state_dict(torch.load(best_condition_model_path, map_location=self.device))
             self.cond_pred_model = self.cond_pred_model.to(self.device)
         
-        preds = []
-        trues = []
+        benchmark_only = bool(benchmark_only)
+        bench_warmup = max(0, int(getattr(self.args, 'bench_warmup', 20)))
+        bench_max_steps = int(getattr(self.args, 'bench_max_steps', 100))
+        bench_skip_last = bool(int(getattr(self.args, 'bench_skip_last', 1)))
+        bench_sync_cuda = bool(int(getattr(self.args, 'bench_sync_cuda', 1)))
+        use_cuda_timing = bench_sync_cuda and self.args.use_gpu and torch.cuda.is_available()
+
+        if benchmark_only:
+            print('[BENCHMARK] Running pure inference benchmark mode.')
+            print('[BENCHMARK] Metrics/CRPS computation is skipped.')
+            print(f'[BENCHMARK] warmup={bench_warmup}, max_steps={bench_max_steps}, '
+                  f'skip_last={int(bench_skip_last)}, sync_cuda={int(use_cuda_timing)}')
+
+        preds = [] if not benchmark_only else None
+        trues = [] if not benchmark_only else None
         folder_path = '../test_results/' + setting + '/'
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
@@ -535,6 +548,11 @@ class Exp_Main(Exp_Basic):
         total_mae = 0.0
         total_samples = 0.0
         sum_crps = 0.0
+        bench_latencies_ms = []
+        bench_total_samples = 0
+
+        if benchmark_only and self.args.use_gpu and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(self.device)
         
         with torch.no_grad():
             for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(test_loader):
@@ -548,6 +566,21 @@ class Exp_Main(Exp_Basic):
                         "skipping this batch."
                     )
                     continue
+
+                if benchmark_only and bench_skip_last and i == len(test_loader) - 1:
+                    if int(batch_x.shape[0]) != int(self.args.test_batch_size):
+                        print(f"[BENCHMARK] Skipping last incomplete batch at step {i}: "
+                              f"size={batch_x.shape[0]}, expected={self.args.test_batch_size}")
+                        continue
+
+                can_time_batch = (
+                    benchmark_only
+                    and i >= bench_warmup
+                    and (bench_max_steps <= 0 or len(bench_latencies_ms) < bench_max_steps)
+                )
+                if can_time_batch and use_cuda_timing:
+                    torch.cuda.synchronize(self.device)
+                infer_t0 = time.perf_counter() if can_time_batch else None
 
                 # decoder input
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
@@ -656,6 +689,16 @@ class Exp_Main(Exp_Basic):
 
                 outputs = np.concatenate(gen_y_box, axis=1)
 
+                if can_time_batch:
+                    if use_cuda_timing:
+                        torch.cuda.synchronize(self.device)
+                    elapsed_ms = (time.perf_counter() - infer_t0) * 1000.0
+                    bench_latencies_ms.append(elapsed_ms)
+                    bench_total_samples += int(batch_x.shape[0])
+                    if len(bench_latencies_ms) % 10 == 0:
+                        print(f"[BENCHMARK] timed_batches={len(bench_latencies_ms)} "
+                              f"last_latency_ms={elapsed_ms:.3f}")
+
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, :, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:]
@@ -670,6 +713,13 @@ class Exp_Main(Exp_Basic):
                         f"pred finite={np.isfinite(pred).all()}, true finite={np.isfinite(true).all()}. "
                         "Skipping this batch for metrics."
                     )
+                    continue
+
+                if benchmark_only:
+                    del outputs
+                    gc.collect()
+                    if bench_max_steps > 0 and len(bench_latencies_ms) >= bench_max_steps:
+                        break
                     continue
 
                 batch_crps = self.calculate_batch_crps(pred, true)
@@ -699,6 +749,30 @@ class Exp_Main(Exp_Basic):
                     print('Testing: %d/%d cost time: %f min' % (
                         i, len(test_loader), (time.time() - minibatch_sample_start) / 60))
                     minibatch_sample_start = time.time()
+
+        if benchmark_only:
+            if len(bench_latencies_ms) == 0:
+                print("⚠️ Benchmark mode enabled but no timed batches were collected.")
+                return float("nan"), float("nan"), float("nan"), float("nan")
+
+            lat_arr = np.array(bench_latencies_ms, dtype=np.float64)
+            total_bench_time_s = lat_arr.sum() / 1000.0
+            throughput = (
+                bench_total_samples / total_bench_time_s if total_bench_time_s > 0 else float("nan")
+            )
+            peak_mem_mb = float("nan")
+            if self.args.use_gpu and torch.cuda.is_available():
+                peak_mem_mb = torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+
+            print('Model Type: {}'.format('Flow Matching' if self.use_flow_matching else 'Diffusion'))
+            print('[BENCHMARK] Summary')
+            print(f"[BENCHMARK] timed_batches={len(lat_arr)}, timed_samples={bench_total_samples}")
+            print(f"[BENCHMARK] latency_ms(mean/p50/p95)="
+                  f"{lat_arr.mean():.3f}/{np.percentile(lat_arr, 50):.3f}/{np.percentile(lat_arr, 95):.3f}")
+            print(f"[BENCHMARK] throughput(samples/s)={throughput:.3f}")
+            if np.isfinite(peak_mem_mb):
+                print(f"[BENCHMARK] peak_gpu_mem_mb={peak_mem_mb:.2f}")
+            return float("nan"), float("nan"), float("nan"), float("nan")
 
         print('total_samples', total_samples)
         if total_samples == 0:

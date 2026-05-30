@@ -22,17 +22,26 @@ class Exp_Basic(object):
 
     def _acquire_device(self):
         if torch.cuda.is_available():
+            cuda_count = torch.cuda.device_count()
             if self.args.use_gpu:
-                os.environ["CUDA_VISIBLE_DEVICES"] = str(
-                    self.args.gpu) if not self.args.use_multi_gpu else self.args.devices
-                device = torch.device('cuda:{}'.format(self.args.gpu))
-                print('Use GPU: cuda:{}'.format(self.args.gpu))
+                gpu_id = int(self.args.gpu)
+                if gpu_id < 0 or gpu_id >= cuda_count:
+                    print(f'[WARN] Requested cuda:{gpu_id}, but only {cuda_count} visible CUDA device(s). '
+                          f'Falling back to cuda:0.')
+                    gpu_id = 0
+                    self.args.gpu = 0
+                device = torch.device(f'cuda:{gpu_id}')
+                print(f'Use GPU: cuda:{gpu_id} (visible_cuda_count={cuda_count})')
             else:
                 device = torch.device('cpu')
                 print('Use CPU')
         else:
-            device_name = f'mps:0'
-            device = torch.device(device_name)
+            if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                device = torch.device('mps')
+                print('Use MPS')
+            else:
+                device = torch.device('cpu')
+                print('Use CPU')
         return device
 
     def _get_data(self):
